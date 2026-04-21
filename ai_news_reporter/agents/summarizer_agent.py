@@ -3,8 +3,7 @@ from services.ollama_service import OllamaService
 
 logger = logging.getLogger(__name__)
 
-_MIN_SUMMARY_LENGTH = 100   # UPDATED: increased from 50 for more detailed summaries
-
+_MIN_SUMMARY_LENGTH = 100   
 
 class SummarizerAgent:
     _summary_cache = {}  # simple in‑memory cache

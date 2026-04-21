@@ -52,9 +52,9 @@ _TWITTER_PERSONAS = [
 ]
 
 _SKIP_PREFIXES = ("here is", "here's", "linkedin post:", "facebook post:", "twitter post:", "tweet:", "post:", "---", "```", "sure", "of course")
-_MAX_WORDS_LINKEDIN = 200
-_MAX_WORDS_FACEBOOK = 180
-_MAX_CHARS_TWITTER = 280
+_MAX_WORDS_LINKEDIN = 100
+_MAX_WORDS_FACEBOOK = 100
+_MAX_CHARS_TWITTER = 100
 
 
 class FormatterAgent:

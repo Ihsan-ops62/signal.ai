@@ -1,6 +1,7 @@
 import asyncio
 import logging
 import time
+import hashlib
 import httpx
 from typing import Optional
 
@@ -32,6 +33,24 @@ async def _check_rate_limit(username: str, platform: str = "linkedin") -> bool:
         return False
     await coll.update_one({"_id": doc["_id"]}, {"$inc": {"count": 1}, "$set": {"last_post_time": now}})
     return True
+
+
+async def _is_duplicate_content(username: str, content: str) -> bool:
+    """Check if the same content was posted by this user in the last hour."""
+    if not username:
+        return False
+    coll = MongoDB.get_collection("posts")
+    content_hash = hashlib.md5(content.encode()).hexdigest()
+    one_hour_ago = time.time() - 3600
+    doc = await coll.find_one({
+        "user_id": username,
+        "content_hash": content_hash,
+        "created_at": {"$gt": one_hour_ago}
+    })
+    if doc:
+        logger.info("Duplicate content detected for user %s (hash %s)", username, content_hash)
+        return True
+    return False
 
 
 class LinkedInService:
@@ -95,6 +114,13 @@ class LinkedInService:
                 "error": "No LinkedIn access token found for this user. Please connect your account.",
             }
 
+        # Check for duplicate content within last hour
+        if username and await _is_duplicate_content(username, content):
+            return {
+                "success": False,
+                "error": "Duplicate post: You already published this exact content recently. Please wait or change the content."
+            }
+
         if username:
             allowed = await _check_rate_limit(username, "linkedin")
             if not allowed:
@@ -130,6 +156,7 @@ class LinkedInService:
         result = await LinkedInService._post_with_retry(headers, payload)
         if result["success"]:
             result["platform"] = "linkedin"
+            # Store content hash for future duplicate checks (will be done in store_results)
         return result
 
     @staticmethod

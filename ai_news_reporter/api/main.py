@@ -1,6 +1,5 @@
-"""
-main.py — AI News Reporter FastAPI application
-"""
+
+import json
 import time
 import uuid
 import logging
@@ -15,6 +14,9 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import RedirectResponse, FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.security import OAuth2PasswordRequestForm
+import httpx
+from jose import JWTError
+import jwt
 
 from graph.workflow import NewsReporterGraph
 from agents.conversation_agent import ConversationAgent
@@ -36,8 +38,9 @@ from services.oauth_service import (
     store_token,
 )
 from services.linkedin_service import LinkedInService
+from services.twitter_service import TwitterService
 from auth.auth_file import (
-    Token, User, get_current_active_user, get_user,
+    ALGORITHM, SECRET_KEY, Token, User, get_current_active_user, get_user,
     authenticate_user, create_access_token, get_password_hash,
     ACCESS_TOKEN_EXPIRE_MINUTES, oauth2_scheme,
 )
@@ -50,14 +53,14 @@ if os.getenv("LANGCHAIN_API_KEY"):
     os.environ.setdefault("LANGCHAIN_TRACING_V2", "true")
     os.environ.setdefault("LANGCHAIN_PROJECT", "ai-news-reporter")
     try:
-        import langsmith  # noqa
+        import langsmith  # noq
     except ImportError:
         pass
 
 setup_logging()
 logger = logging.getLogger(__name__)
 
-SESSION_TTL_SECONDS: int = 60_000_000
+SESSION_TTL_SECONDS: int = 60000000
 _pending_sessions: dict[str, tuple[dict, float]] = {}
 
 whisper_model: Optional[WhisperModel] = None
@@ -103,7 +106,7 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-# ── STATIC FRONTEND ────────────────────────────────────────────────────────────
+# static frontend
 @app.get("/", response_class=HTMLResponse)
 async def serve_frontend():
     for candidate in [
@@ -121,7 +124,7 @@ static_dir = Path(__file__).parent / "static"
 if static_dir.exists():
     app.mount("/static", StaticFiles(directory=str(static_dir)), name="static")
 
-# ── AUTH ───────────────────────────────────────────────────────────────────────
+# auth endpoints
 @app.post("/auth/register")
 async def register(
     username: str,
@@ -185,7 +188,7 @@ async def logout(
 async def read_users_me(current_user: User = Depends(get_current_active_user)):
     return current_user
 
-# ── LINKEDIN OAUTH ─────────────────────────────────────────────────────────────
+# linkedin oauth
 @app.get("/auth/linkedin/connect")
 async def linkedin_connect(current_user: User = Depends(get_current_active_user)):
     try:
@@ -211,7 +214,43 @@ async def linkedin_disconnect(current_user: User = Depends(get_current_active_us
     await delete_token(current_user.username, "linkedin")
     return {"status": "disconnected", "platform": "linkedin"}
 
-# ── MANUAL TOKEN ENDPOINTS ─────────────────────────────────────────────────────
+# twitter oauth
+@app.get("/auth/twitter/connect")
+async def twitter_connect(current_user: User = Depends(get_current_active_user)):
+    """
+    Generates the OAuth 2.0 authorization URL for Twitter using PKCE.
+    """
+    try:
+        state, code_verifier = TwitterService.create_pkce_state(current_user.username)
+        auth_url = TwitterService.get_auth_url(state, code_verifier)
+        return {"auth_url": auth_url}
+    except ValueError as exc:
+        raise HTTPException(status_code=500, detail=str(exc))
+
+@app.get("/auth/twitter/callback")
+async def twitter_callback(code: str, state: str):
+    """
+    Handles the callback from Twitter after user authorization.
+    Exchanges the auth code for access and refresh tokens.
+    """
+    validation_result = TwitterService.validate_pkce_state(state)
+    if not validation_result:
+        return RedirectResponse(url=f"{FRONTEND_URL}?twitter_error=invalid_state")
+
+    username, code_verifier = validation_result
+    result = await TwitterService.exchange_code(code, username, code_verifier)
+
+    if not result.get("success"):
+        err = str(result.get("error", "unknown")).replace(" ", "_")[:60]
+        return RedirectResponse(url=f"{FRONTEND_URL}?twitter_error={err}")
+    return RedirectResponse(url=f"{FRONTEND_URL}?twitter_connected=true")
+
+@app.delete("/auth/twitter/disconnect")
+async def twitter_disconnect(current_user: User = Depends(get_current_active_user)):
+    await delete_token(current_user.username, "twitter")
+    return {"status": "disconnected", "platform": "twitter"}
+
+# mannual token endpoint
 @app.post("/auth/linkedin/manual-token")
 async def linkedin_manual_token(
     access_token: str,
@@ -281,16 +320,40 @@ async def twitter_manual_token(
     access_token: str,
     current_user: User = Depends(get_current_active_user),
 ):
-    """Store a Twitter OAuth 2.0 Bearer Token (user-level)."""
-    import httpx
+  
+    
     try:
         async with httpx.AsyncClient(timeout=10.0) as client:
             resp = await client.get(
                 "https://api.twitter.com/2/users/me",
                 headers={"Authorization": f"Bearer {access_token}"}
             )
+        
+        if resp.status_code == 403:
+            error_detail = resp.json().get("detail", "")
+            if "oauth2" in error_detail.lower():
+                raise HTTPException(
+                    status_code=400,
+                    detail="Token is invalid or missing required scopes. "
+                           "Please generate a token with scopes: tweet.read, tweet.write, users.read, offline.access. "
+                           "Alternatively, use the OAuth flow by clicking 'Connect Twitter' in Settings."
+                )
+            else:
+                raise HTTPException(status_code=400, detail=f"Twitter API error: {error_detail}")
+        
         if resp.status_code != 200:
-            raise HTTPException(status_code=400, detail="Invalid Twitter access token")
+            raise HTTPException(
+                status_code=400,
+                detail=f"Invalid Twitter access token (HTTP {resp.status_code}). Please check your token."
+            )
+        
+        user_data = resp.json().get("data", {})
+        user_id = user_data.get("id")
+        if not user_id:
+            raise HTTPException(status_code=400, detail="Token does not identify a Twitter user.")
+            
+    except httpx.RequestError as e:
+        raise HTTPException(status_code=400, detail=f"Network error validating token: {str(e)}")
     except Exception as e:
         raise HTTPException(status_code=400, detail=f"Validation failed: {str(e)}")
 
@@ -298,22 +361,17 @@ async def twitter_manual_token(
         "access_token": access_token,
         "expires_at": str(time.time() + 7200),
         "token_type": "Bearer",
+        "twitter_user_id": user_id,
     }
     await store_token(current_user.username.lower(), "twitter", token_data)
-    return {"status": "connected", "platform": "twitter"}
+    return {"status": "connected", "platform": "twitter", "user_id": user_id}
 
-# ── DISCONNECT ENDPOINTS ──────────────────────────────────────────────────────
+# disconnect endpoints for manual tokens
 @app.delete("/auth/facebook/disconnect")
 async def facebook_disconnect(current_user: User = Depends(get_current_active_user)):
     await delete_token(current_user.username, "facebook")
     return {"status": "disconnected"}
 
-@app.delete("/auth/twitter/disconnect")
-async def twitter_disconnect(current_user: User = Depends(get_current_active_user)):
-    await delete_token(current_user.username, "twitter")
-    return {"status": "disconnected"}
-
-# ── LINKEDIN POST MANAGEMENT ───────────────────────────────────────────────────
 @app.delete("/linkedin/posts/{post_id}")
 async def delete_linkedin_post(
     post_id: str,
@@ -324,7 +382,7 @@ async def delete_linkedin_post(
         raise HTTPException(status_code=400, detail=result.get("error", "Delete failed"))
     return {"status": "deleted", "post_id": post_id}
 
-# ── USER CONNECTIONS ───────────────────────────────────────────────────────────
+# user connections status
 @app.get("/user/connections")
 async def get_user_connections(current_user: User = Depends(get_current_active_user)):
     def _status(record):
@@ -333,8 +391,18 @@ async def get_user_connections(current_user: User = Depends(get_current_active_u
         exp = record.get("expires_at")
         valid = True
         if exp:
-            valid = float(exp) > time.time()
+            try:
+                # If exp is a Fernet encrypted string (starts with gAAAAA), it's corrupted
+                if isinstance(exp, str) and exp.startswith('gAAAAA'):
+                    logger.warning(f"Token for {current_user.username} has encrypted expiry – key mismatch")
+                    return {"connected": True, "valid": False, "error": "Token encryption mismatch"}
+                # Otherwise convert to float
+                exp_float = float(exp)
+                valid = exp_float > time.time()
+            except (ValueError, TypeError):
+                valid = False
         return {"connected": True, "valid": valid}
+    
     li = await load_token(current_user.username, "linkedin")
     fb = await load_token(current_user.username, "facebook")
     tw = await load_token(current_user.username, "twitter")
@@ -349,7 +417,7 @@ async def delete_linkedin_token(current_user: User = Depends(get_current_active_
     await delete_token(current_user.username, "linkedin")
     return {"status": "ok"}
 
-# ── STATS ─────────────────────────────────────────────────────────────────────
+# stats
 @app.get("/stats")
 async def get_stats(current_user: User = Depends(get_current_active_user)):
     queries_coll = MongoDB.get_collection("queries")
@@ -365,7 +433,7 @@ async def get_stats(current_user: User = Depends(get_current_active_user)):
         "platforms": {"linkedin": li_posts, "facebook": fb_posts, "twitter": tw_posts},
     }
 
-# ── HEALTH ─────────────────────────────────────────────────────────────────────
+# health check
 @app.get("/health")
 async def health():
     return {
@@ -388,7 +456,7 @@ async def check_ollama():
     except Exception as e:
         return {"status": "error", "detail": str(e)}
 
-# ── CORE QUERY / CONFIRM ───────────────────────────────────────────────────────
+# core query handling
 @app.post("/query", response_model=QueryResponse)
 async def handle_query(
     req: QueryRequest,
@@ -450,7 +518,7 @@ async def confirm_query(
         success=post_ok if req.confirmed else True,
     )
 
-# ── CHAT (HTTP FALLBACK) ───────────────────────────────────────────────────────
+# chat http fallback
 @app.post("/chat", response_model=ChatResponse)
 async def handle_chat(
     req: ChatRequest,
@@ -466,7 +534,7 @@ async def handle_chat(
                 session_id=req.session_id or current_user.username,
                 user_id=current_user.username,
             ),
-            timeout=400.0,
+            timeout=4000.0,
         )
         action = conversation_agent.detect_action(req.message)
         return ChatResponse(response=response, action=action)
@@ -476,7 +544,7 @@ async def handle_chat(
         logger.exception("Chat error: %s", exc)
         raise HTTPException(status_code=500, detail=str(exc))
 
-# ── SESSION HISTORY ────────────────────────────────────────────────────────────
+# session history
 @app.get("/sessions")
 async def list_user_sessions(current_user: User = Depends(get_current_active_user)):
     coll = MongoDB.get_collection("contexts")
@@ -494,27 +562,33 @@ async def list_user_sessions(current_user: User = Depends(get_current_active_use
         })
     return {"sessions": sessions}
 
-@app.get("/session/{session_id}")
-async def get_session_messages(
+@app.delete("/session/{session_id}")
+async def delete_user_session(
     session_id: str,
     current_user: User = Depends(get_current_active_user),
-):
-    context = await MemoryAgent.load_context(session_id)
-    if not context:
-        raise HTTPException(status_code=404, detail="Session not found")
+    ):
+    # Verify ownership and delete from contexts
     coll = MongoDB.get_collection("contexts")
-    doc = await coll.find_one({"session_id": session_id})
-    if doc and doc.get("user_id") != current_user.username:
-        raise HTTPException(status_code=403, detail="Not authorized")
-    return {"session_id": session_id, "messages": context}
+    result = await coll.delete_one({"session_id": session_id, "user_id": current_user.username})
+    
+    if result.deleted_count == 0:
+        raise HTTPException(status_code=404, detail="Session not found or not authorized")
+        
+    # Clean up any pending graph/agent state
+    sessions_coll = MongoDB.get_collection("sessions")
+    await sessions_coll.delete_one({"session_id": session_id})
+    
+    return {"status": "deleted", "session_id": session_id}
 
-# ── WEBSOCKET ─────────────────────────────────────────────────────────────────
+# websocket
 @app.websocket("/ws")
 async def websocket_endpoint(websocket: WebSocket):
     await websocket.accept()
     authenticated_user: Optional[User] = None
+    voice_session_active = False
 
     try:
+        # Authenticate
         auth_msg = await websocket.receive_json()
         token_val = auth_msg.get("token")
         if not token_val:
@@ -522,8 +596,7 @@ async def websocket_endpoint(websocket: WebSocket):
             await websocket.close()
             return
 
-        from jose import jwt, JWTError
-        from auth.auth_file import SECRET_KEY, ALGORITHM
+       
         try:
             payload = jwt.decode(token_val, SECRET_KEY, algorithms=[ALGORITHM])
             username = payload.get("sub")
@@ -549,18 +622,58 @@ async def websocket_endpoint(websocket: WebSocket):
         await websocket.send_json({"type": "auth_ok"})
         logger.info("WebSocket authenticated for user %s", authenticated_user.username)
 
-    except WebSocketDisconnect:
-        return
-    except Exception as e:
-        logger.error("WebSocket auth error: %s", e)
-        await websocket.close()
-        return
-
-    try:
+        # Main message loop
         while True:
-            data = await websocket.receive_json()
+            try:
+                # Receive with timeout to allow ping/pong
+                msg = await asyncio.wait_for(websocket.receive(), timeout=60.0)
+            except asyncio.TimeoutError:
+                # Send ping to keep connection alive
+                try:
+                    await websocket.send_json({"type": "ping"})
+                except:
+                    break
+                continue
+            except (WebSocketDisconnect, RuntimeError) as e:
+                # RuntimeError happens when receive is called after disconnect
+                logger.debug("WebSocket receive stopped: %s", e)
+                break
+
+            # Handle binary messages (voice audio)
+            if "bytes" in msg:
+                # If voice session is not active, we cannot process
+                # For now, ignore; voice session must be started via JSON
+                continue
+
+            # Handle text messages (JSON)
+            if "text" not in msg:
+                continue
+
+            try:
+                data = json.loads(msg["text"])
+            except json.JSONDecodeError:
+                continue
+
             msg_type = data.get("type")
             session_id = data.get("session_id") or authenticated_user.username
+
+            if msg_type == "ping":
+                await websocket.send_json({"type": "pong"})
+                continue
+
+            if msg_type == "voice":
+                if whisper_model is None:
+                    await websocket.send_json({"type": "error", "message": "Whisper model not loaded"})
+                    continue
+                # Start voice session – it will take over receiving messages
+                session = VoicePipelineSession(
+                    websocket, whisper_model, conversation_agent, session_id
+                )
+                voice_session_active = True
+                await session.run()
+                voice_session_active = False
+                # After voice session ends, continue the loop (do not break)
+                continue
 
             if msg_type == "chat":
                 message = data["message"]
@@ -597,16 +710,6 @@ async def websocket_endpoint(websocket: WebSocket):
                     except Exception:
                         pass
 
-            elif msg_type == "voice":
-                if whisper_model is None:
-                    await websocket.send_json({"type": "error", "message": "Whisper model not loaded"})
-                    continue
-                session = VoicePipelineSession(
-                    websocket, whisper_model, conversation_agent, session_id
-                )
-                await session.run()
-                break
-
             elif msg_type == "stop":
                 await websocket.send_json({"type": "stopped"})
 
@@ -622,16 +725,19 @@ async def websocket_endpoint(websocket: WebSocket):
                     "context": context,
                 })
 
-            elif msg_type == "ping":
-                await websocket.send_json({"type": "pong"})
-
     except WebSocketDisconnect:
         logger.info(
             "WebSocket disconnected for user %s",
             authenticated_user.username if authenticated_user else "unknown",
         )
+    except Exception as e:
+        logger.exception("Unexpected WebSocket error: %s", e)
+        try:
+            await websocket.close()
+        except:
+            pass
 
-# ── ACTIVITY ──────────────────────────────────────────────────────────────────
+#activity
 @app.get("/activity")
 async def get_recent_activity(
     current_user: User = Depends(get_current_active_user),

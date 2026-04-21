@@ -8,6 +8,8 @@ from collections import OrderedDict
 from services.ollama_service import OllamaService
 from agents.memory_agent import MemoryAgent
 from agents.linkedin_agent import LinkedInAgent
+from agents.facebook_agent import FacebookAgent
+from agents.twitter_agent import TwitterAgent
 
 logger = logging.getLogger(__name__)
 
@@ -55,6 +57,8 @@ class ConversationAgent:
 
     def _extract_post_content(self, user_message: str) -> Optional[str]:
         msg = user_message.strip()
+
+        # 1. Extract from explicit quotes first (always prioritized)
         quote_pattern = r'["\'](.*?)["\']|“([^”]*)”|‘([^’]*)’'
         matches = re.findall(quote_pattern, msg)
         quoted = []
@@ -65,34 +69,41 @@ class ConversationAgent:
         if quoted:
             return max(quoted, key=len)
         
-        typo_variants = r'post|upload|uplaod'
-        patterns = [
-            rf'(?:{typo_variants})\s+this\s+post\s+(.+?)\s+to\s+linked[ -]?in',
-            rf'(?:{typo_variants})\s+this\s+(.+?)\s+to\s+linked[ -]?in',
-            rf'(?:{typo_variants})\s+this\s+(.+?)\s+to\s+linkedin',
-        ]
-        for pat in patterns:
-            match = re.search(pat, msg, re.IGNORECASE)
-            if match:
-                content = match.group(1).strip()
-                if content:
-                    return content
-        
-        simple = re.search(r'^post\s+(.+?)\s+to\s+linked[ -]?in$', msg, re.IGNORECASE)
-        if simple:
-            return simple.group(1).strip()
-        
+        # 2. Extract based on natural conversational intent prefixes
         lower_msg = msg.lower()
-        if lower_msg.startswith("post ") or lower_msg.startswith("upload ") or lower_msg.startswith("uplaod "):
-            if lower_msg.startswith("post "):
-                content = msg[5:].strip()
-            elif lower_msg.startswith("upload "):
-                content = msg[7:].strip()
-            else:
-                content = msg[7:].strip()
-            content = re.sub(r'\s+to\s+linked[ -]?in$', '', content, flags=re.IGNORECASE)
-            if content and len(content) < 1000:
-                return content
+        prefixes = [
+            "i want to post that", "i want to post", 
+            "can you post that", "can you post", 
+            "post that", "post this", "post the following",
+            "upload that", "upload this", 
+            "share that", "share this",
+            "tweet that", "tweet this"
+        ]
+
+        extracted = None
+        for prefix in prefixes:
+            idx = lower_msg.find(prefix)
+            if idx != -1:
+                start_idx = idx + len(prefix)
+                # Strip leading colons, dashes, or whitespace
+                extracted = msg[start_idx:].lstrip(" :-,")
+                break
+
+        # Fallback for simple "post [content]"
+        if not extracted and lower_msg.startswith("post "):
+            extracted = msg[5:].strip()
+
+        if extracted:
+            # Clean up destination tags at the end of the message (e.g., " to linkedin")
+            extracted = re.sub(r'(?i)\s+(to|on|in)\s+(linkedin|facebook|twitter|fb|x)[.\s]*$', '', extracted)
+            
+            # Clean up any lingering edge quotes
+            extracted = extracted.strip(' "\'”’“‘')
+            
+            # Ensure it's substantial enough to be a post
+            if len(extracted) > 5:
+                return extracted
+                
         return None
 
     def detect_platforms(self, user_message: str) -> List[str]:
@@ -108,7 +119,6 @@ class ConversationAgent:
             platforms.append("linkedin")
         return platforms
 
-    # ── NEW: Guard against posting without news ─────────────────────────────
     async def _handle_post_without_news(self, session_id: str, user_message: str, user_id: Optional[str] = None) -> Optional[str]:
         """If user wants to post but no news summaries exist, offer to search first."""
         cached = self._last_graph_state.get(session_id)
@@ -119,7 +129,6 @@ class ConversationAgent:
                "Just say something like *'Find AI news'* and then you can post it.")
         await self._add_to_context(session_id, "assistant", msg, user_id=user_id)
         return msg
-    # ────────────────────────────────────────────────────────────────────────
 
     async def chat_stream(
         self, user_message: str, session_id: Optional[str] = None,
@@ -131,25 +140,33 @@ class ConversationAgent:
 
         direct_content = self._extract_post_content(user_message)
         if direct_content:
+            # Detect which platforms the user wants to post to
+            platforms = self.detect_platforms(user_message)
+            
             if session_id in self._pending_sessions:
                 logger.info("Clearing pending session %s due to new direct post", session_id)
                 del self._pending_sessions[session_id]
                 await MemoryAgent.delete_session(session_id)
             
-            try:
-                result = await LinkedInAgent.post(content=direct_content, username=user_id)
-                if result.get("success"):
-                    post_id = result.get("post_id")
-                    if post_id and post_id != "unknown":
-                        link = f"https://www.linkedin.com/feed/update/{post_id}"
-                        response = f"✅ Posted to LinkedIn!\n\n[View post]({link})"
+            results = []
+            for platform in platforms:
+                try:
+                    if platform == "linkedin":
+                        result = await LinkedInAgent.post(content=direct_content, username=user_id)
+                    elif platform == "facebook":
+                        result = await FacebookAgent.post(content=direct_content, username=user_id)
+                    elif platform == "twitter":
+                        result = await TwitterAgent.post(content=direct_content, username=user_id)
                     else:
-                        response = "✅ Posted successfully!"
-                else:
-                    response = f"❌ Posting failed: {result.get('error', 'Unknown error')}"
-            except Exception as e:
-                logger.error("Direct post failed: %s", e)
-                response = f"❌ Could not post: {e}"
+                        result = {"success": False, "error": f"Unsupported platform {platform}"}
+                    result["platform"] = platform
+                    results.append(result)
+                except Exception as e:
+                    logger.error(f"Direct post to {platform} failed: %s", e)
+                    results.append({"success": False, "error": str(e), "platform": platform})
+            
+            # Build response message
+            response = self._build_multi_platform_response(results)
             
             await self._add_to_context(session_id, "user", user_message, user_id=user_id)
             await self._add_to_context(session_id, "assistant", response, user_id=user_id)
@@ -197,19 +214,25 @@ class ConversationAgent:
             if action == "post_social":
                 direct_content = self._extract_post_content(user_message)
                 if direct_content:
-                    try:
-                        result = await LinkedInAgent.post(content=direct_content, username=user_id)
-                        if result.get("success"):
-                            post_id = result.get("post_id")
-                            if post_id and post_id != "unknown":
-                                link = f"https://www.linkedin.com/feed/update/{post_id}"
-                                response = f"✅ Posted to LinkedIn!\n\n[View post]({link})"
+                    # Multi-platform direct post (similar to above)
+                    platforms = self.detect_platforms(user_message)
+                    results = []
+                    for platform in platforms:
+                        try:
+                            if platform == "linkedin":
+                                result = await LinkedInAgent.post(content=direct_content, username=user_id)
+                            elif platform == "facebook":
+                                result = await FacebookAgent.post(content=direct_content, username=user_id)
+                            elif platform == "twitter":
+                                result = await TwitterAgent.post(content=direct_content, username=user_id)
                             else:
-                                response = "✅ Posted successfully!"
-                        else:
-                            response = f"❌ Posting failed: {result.get('error', 'Unknown error')}"
-                    except Exception as e:
-                        response = f"❌ Could not post: {e}"
+                                result = {"success": False, "error": f"Unsupported platform {platform}"}
+                            result["platform"] = platform
+                            results.append(result)
+                        except Exception as e:
+                            logger.error(f"Direct post to {platform} failed: %s", e)
+                            results.append({"success": False, "error": str(e), "platform": platform})
+                    response = self._build_multi_platform_response(results)
                     await self._add_to_context(session_id, "user", user_message, user_id=user_id)
                     await self._add_to_context(session_id, "assistant", response, user_id=user_id)
                     yield response
@@ -254,6 +277,37 @@ class ConversationAgent:
         await self._add_to_context(session_id, "user", user_message, user_id=user_id)
         await self._add_to_context(session_id, "assistant", full_response, user_id=user_id)
 
+    def _build_multi_platform_response(self, results: List[Dict]) -> str:
+        """Construct a user-friendly message from multiple platform post results."""
+        successes = []
+        failures = []
+        for res in results:
+            platform = res.get("platform", "unknown")
+            if res.get("success"):
+                post_id = res.get("post_id") or res.get("tweet_id")
+                if post_id and post_id != "unknown":
+                    if platform == "linkedin":
+                        link = f"https://www.linkedin.com/feed/update/{post_id}"
+                    elif platform == "twitter":
+                        link = f"https://twitter.com/i/web/status/{post_id}"
+                    else:
+                        link = ""
+                    if link:
+                        successes.append(f"{platform.capitalize()}: [View post]({link})")
+                    else:
+                        successes.append(f"{platform.capitalize()}")
+                else:
+                    successes.append(f"{platform.capitalize()}")
+            else:
+                failures.append(f"{platform.capitalize()}: {res.get('error', 'Unknown error')}")
+        
+        parts = []
+        if successes:
+            parts.append("✅ **Posted successfully to:**\n" + "\n".join(f"• {s}" for s in successes))
+        if failures:
+            parts.append("❌ **Failed to post to:**\n" + "\n".join(f"• {f}" for f in failures))
+        return "\n\n".join(parts)
+
     async def _stream_freeform(self, user_message: str, session_id: str,
                                 voice_mode: bool) -> AsyncIterator[str]:
         ctx         = await self._get_context(session_id)
@@ -261,20 +315,20 @@ class ConversationAgent:
 
         if voice_mode:
             prompt = (
-                'You are "Alex", a friendly AI assistant speaking naturally.\n'
+                'You are "Signal", a friendly AI assistant speaking naturally.\n'
                 f"Conversation context:\n{context_str}\n"
                 f'User just said: "{user_message}"\n'
                 "Respond in 1-2 spoken sentences. No emojis or hashtags."
             )
         else:
             prompt = (
-                'You are "Signal", a warm, human-like AI assistant. '
-                "You help with tech news and LinkedIn posts.\n\n"
+                'You are "Signal", a warm, highly capable AI assistant. '
+                "You help with tech news, social media posts, and discussing software engineering.\n\n"
                 f"Current conversation:\n{context_str}\n"
                 f'User just said: "{user_message}"\n\n'
-                "Respond naturally, briefly, and helpfully. Use occasional emojis.\n"
-                "You can search tech news and post to LinkedIn.\n"
-                "Keep responses to 1-2 sentences unless more is needed."
+                "Respond naturally, intelligently, and helpfully. "
+                "You understand multi-agent systems, AI, and backend architectures. "
+                "Keep responses concise (1-3 sentences) unless the user asks for a detailed explanation."
             )
 
         try:
@@ -430,9 +484,9 @@ class ConversationAgent:
                     failures.append(f"{res.get('platform', 'unknown')}: {res.get('error')}")
             msg = ""
             if successes:
-                msg += f"✅ Posted to {', '.join(s.capitalize() for s in successes)}!\n"
+                msg += f" Posted to {', '.join(s.capitalize() for s in successes)}!\n"
             if failures:
-                msg += f"❌ Failed: {', '.join(failures)}"
+                msg += f" Failed: {', '.join(failures)}"
             return msg.strip()
         success = post_result.get("success", False)
         post_id = post_result.get("post_id") or post_result.get("tweet_id")
@@ -447,9 +501,9 @@ class ConversationAgent:
                 else:
                     link = ""
                 if link:
-                    return f"✅ **Posted to {platform.capitalize()}!**\n\n🔗 [View post]({link})"
-            return f"✅ **Posted successfully to {platform.capitalize()}!**"
-        return f"❌ **Posting failed:** {error}\n\nWant me to try again?"
+                    return f" **Posted to {platform.capitalize()}!**\n\n🔗 [View post]({link})"
+            return f" **Posted successfully to {platform.capitalize()}!**"
+        return f" **Posting failed:** {error}\n\nWant me to try again?"
 
     async def _execute_action(self, user_message: str, action: str, session_id: str,
                                voice_mode: bool, progress_callback: Optional[Callable] = None,
@@ -556,23 +610,33 @@ class ConversationAgent:
     def detect_action(self, user_message: str) -> Optional[str]:
         msg_lower     = user_message.lower()
         news_keywords = {"news", "latest", "update", "headline", "article", "story", "find"}
-        post_keywords = {"post", "share", "publish", "upload", "uplaod"}
+        post_keywords = {"post", "share", "publish", "upload", "uplaod", "tweet"}
         search_kws    = {"search", "find", "get", "fetch"}
 
         has_news   = any(kw in msg_lower for kw in news_keywords)
         has_post   = any(kw in msg_lower for kw in post_keywords)
         has_search = any(kw in msg_lower for kw in search_kws)
 
-        if has_news and has_post:
-            return "news_then_post"
+        # Direct post detection
         if has_post and not has_news:
             return "post_social"
+            
+        if has_news and has_post:
+            return "news_then_post"
+            
+        # Standard conversation vs Search detection
         if has_news or has_search:
-            trivial = {"about yourself", "how are you", "what's up", "hello", "hi"}
+            # Expanded conversational bypass list
+            trivial = {
+                "about yourself", "how are you", "what's up", "hello", "hi", 
+                "i am a", "i work with", "i build"
+            }
             if any(t in msg_lower for t in trivial):
-                return None
+                return None  # Route to freeform chat
+                
             if len(user_message.split()) >= 3:
                 return "search_news"
+                
         return None
 
     def _build_context_from_list(self, context: list) -> str:

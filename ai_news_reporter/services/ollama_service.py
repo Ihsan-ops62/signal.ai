@@ -12,7 +12,7 @@ logger = logging.getLogger(__name__)
 class OllamaService:
 
     _DEFAULT_TEMPERATURE: float = 0.7
-    _LLM_TIMEOUT: float = 120.0   # 120 seconds (was 400000)
+    _LLM_TIMEOUT: float = 12000.0   # 120 seconds (was 400000)
     def __init__(self) -> None:
         self.base_url: str = config.OLLAMA_BASE_URL
         self.model: str = config.OLLAMA_MODEL

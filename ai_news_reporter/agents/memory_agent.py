@@ -1,3 +1,4 @@
+import hashlib
 import logging
 from datetime import datetime, timezone
 from typing import Optional, List, Dict, Any
@@ -54,13 +55,17 @@ class MemoryAgent:
         post_result: dict,
         user_id: Optional[str] = None,
     ) -> None:
+       
         post_id = post_result.get("post_id")
         platform = post_result.get("platform", "linkedin")
         status = "success" if post_result.get("success") else "failed"
 
+        content_hash = hashlib.md5(content.encode()).hexdigest() if content else None
+
         doc = {
             "user_query_id": query_id,
             "content": content,
+            "content_hash": content_hash,
             "platform": platform,
             "platform_post_id": post_id,
             "status": status,
